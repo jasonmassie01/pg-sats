@@ -45,8 +45,11 @@ UPDATE, DELETE).  It:
 2. Verifies `pg_sats_cost_per_query > 0`.
 3. Calls `deduct_sats()` to update `pg_sats.balances` and append a row
    to `pg_sats.query_history`.
-4. If `pg_sats.enforce` is true and the balance is zero or negative,
-   emits a NOTICE or WARNING (but never cancels the query).
+4. If `pg_sats.enforce` is true and the balance is insufficient,
+   raises `ERROR` to abort the query before it runs, and includes the
+   pending BOLT-11 invoice in the error message so any external payer
+   can settle it.  In soft mode (`enforce = false`) it emits NOTICE/WARNING
+   but allows the query through.
 5. Chains to `prev_ExecutorStart` (another extension's hook) or
    `standard_ExecutorStart` (the built-in path).
 
@@ -195,7 +198,7 @@ cover every statement type.
 | Decision | Rationale | Trade-off |
 |---|---|---|
 | **Flat cost per query** | Simplicity; no need to parse query plans or estimate I/O. | A trivial `SELECT 1` costs the same as a full-table scan. |
-| **Warn, never block** | Avoids breaking applications.  Negative balances are allowed. | Cannot truly enforce a hard spending limit (v2 goal). |
+| **Hard block in enforce mode** | `enforce = true` raises `ERROR` before the query runs; `enforce = false` (default) warns only. | Applications must handle the error and prompt for payment. |
 | **PGC_USERSET scope for GUCs** | Lets each session override cost/enforce without superuser. | A user could `SET pg_sats.cost_per_query = 0` to bypass metering.  Production deployments should use `ALTER ROLE … SET` or restrict with `pg_sats.enforce` at a higher context. |
 | **`snprintf` for query building** | Keeps the code self-contained with no external dependencies. | Role names and query text are interpolated directly.  This is acceptable for internal bookkeeping tables but would be a risk if exposed to untrusted input.  Parameterized queries via `SPI_execute_with_args` would be safer. |
 | **100-row limit in history** | Prevents a single `pg_sats.history()` call from returning millions of rows. | Users with long histories need direct queries against `pg_sats.query_history`. |
@@ -338,15 +341,17 @@ balance automatically once the payment settles.
    );
    ```
 
-### Implementation phases
+### Implementation status
 
-| Phase | Scope |
-|---|---|
-| **2a** | gRPC client library integration (libcurl + protobuf-c or a lightweight REST wrapper for LND's REST API). |
-| **2b** | `generate_invoice()` function + `pg_sats.invoices` table. |
-| **2c** | Background worker that polls and auto-deposits. |
-| **2d** | CLN support (commando or gRPC). |
-| **2e** | HODL invoices for pre-pay escrow (pay before query executes). |
+| Phase | Status | Details |
+|---|---|---|
+| **1** | Completed | Core hooks, balances, SPI accounting. |
+| **2a** | Completed | Real LND REST calls via libcurl (`generate_invoice`, bg-worker polling). |
+| **2b** | Completed | `pg_sats.invoices` table + `generate_invoice()`. |
+| **2c** | Completed | Background worker polls LND `/v2/invoices/lookup`; settles on payment. |
+| **2d** | Pending | CLN support. |
+| **2e** | Pending | HODL invoices. |
+
 
 ### Why a background worker instead of synchronous calls
 
